@@ -6,6 +6,7 @@ import base64
 import re
 import os
 import io
+import contextvars
 import traceback
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -16,17 +17,27 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 # ─── CONFIGURAÇÃO ───────────────────────────────────────────────
 DISCORD_TOKEN    = os.environ.get("DISCORD_TOKEN")
-CHANNEL_ID       = 1515076780845695057
+CHANNEL_ID       = 1515076780845695057   # canal 1 (principal)
+CHANNEL_ID_2     = 1575351888063369356   # canal 2 (ranking independente)
 ANTHROPIC_KEY    = os.environ.get("ANTHROPIC_API_KEY")
 SHEETS_JSON_FILE = os.path.join(BASE_DIR, "rise-bot-cp2.json")
 SPREADSHEET_ID   = "1-JrUd_siOexwq-p92X3DCHMogPYOlu7Da6i8WSvOt6g"
 MEMBERS_SHEET    = "MEMBERS"
 RANKING_SHEET    = "Ranking"
+RANKING_SHEET_2  = os.environ.get("RANKING_SHEET_2", "Ranking2")
 DATA_DIR         = os.environ.get("DATA_DIR", BASE_DIR)  # no Railway: apontar para o Volume (ex: /data)
 STATE_FILE       = os.path.join(DATA_DIR, "ranking_state.json")
+STATE_FILE_2     = os.path.join(DATA_DIR, "ranking_state_2.json")
 ADMIN_ROLE_NAME  = "Admin"
 BRASILIA_TZ      = timezone(timedelta(hours=-3))
 # ────────────────────────────────────────────────────────────────
+
+# Cada canal tem seu proprio estado (pontos) e sua propria aba de ranking. Todos usam a mesma aba MEMBERS.
+CHANNELS = {
+    CHANNEL_ID:   {"state_file": STATE_FILE,   "ranking_sheet": RANKING_SHEET,   "principal": True},
+    CHANNEL_ID_2: {"state_file": STATE_FILE_2, "ranking_sheet": RANKING_SHEET_2, "principal": False},
+}
+_ctx = contextvars.ContextVar("canal_ctx", default=CHANNELS[CHANNEL_ID])
 
 intents = discord.Intents.all()
 client  = discord.Client(intents=intents)
@@ -34,11 +45,12 @@ client  = discord.Client(intents=intents)
 # ── Estado persistente ───────────────────────────────────────────
 
 def load_state():
-    if Path(STATE_FILE).exists():
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
+    state_file = _ctx.get()["state_file"]
+    if Path(state_file).exists():
+        with open(state_file, "r", encoding="utf-8") as f:
             return json.load(f)
     # Primeira execucao no Railway: importa o estado do PC se a variavel INITIAL_STATE_JSON existir
-    initial = os.environ.get("INITIAL_STATE_JSON")
+    initial = os.environ.get("INITIAL_STATE_JSON") if _ctx.get()["principal"] else None
     if initial:
         try:
             state = json.loads(initial)
@@ -54,8 +66,9 @@ def load_state():
     }
 
 def save_state(state):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    state_file = _ctx.get()["state_file"]
+    os.makedirs(os.path.dirname(state_file), exist_ok=True)
+    with open(state_file, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 # ── Google Sheets Auth ───────────────────────────────────────────
@@ -285,8 +298,26 @@ async def extract_names_from_image(image_bytes: bytes, members: dict, media_type
 
 # ── Atualizar Google Sheets ──────────────────────────────────────
 
+async def ensure_sheet_tab(token: str, nome_aba: str):
+    """Cria a aba de ranking se ela ainda nao existir na planilha."""
+    base = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}"
+    headers = {"Authorization": f"Bearer {token}"}
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{base}?fields=sheets.properties.title", headers=headers) as resp:
+            info = await resp.json()
+        titulos = [sh["properties"]["title"] for sh in info.get("sheets", [])]
+        if nome_aba not in titulos:
+            async with session.post(f"{base}:batchUpdate", headers=headers,
+                                    json={"requests": [{"addSheet": {"properties": {"title": nome_aba}}}]}) as resp:
+                res = await resp.json()
+                print(f"[INFO] aba '{nome_aba}' criada: {resp.status}")
+                if resp.status != 200:
+                    raise RuntimeError(f"nao foi possivel criar a aba {nome_aba}: {res}")
+
 async def update_sheets(state: dict, members: dict):
     token = await get_sheets_token()
+    ranking_sheet = _ctx.get()["ranking_sheet"]
+    await ensure_sheet_tab(token, ranking_sheet)
     excluded = set(state.get("excluded_players", []))
     raw_pts = {name: pts for name, pts in state.get("player_points", {}).items() if normalize(name) not in excluded}
 
@@ -309,11 +340,11 @@ async def update_sheets(state: dict, members: dict):
     for name, pts in sorted(player_pts.items(), key=lambda x: (-x[1], x[0])):
         rows.append([name, pts])
 
-    clear_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/'{RANKING_SHEET}'!A1:B1000:clear"
+    clear_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/'{ranking_sheet}'!A1:B1000:clear"
     async with aiohttp.ClientSession() as session:
         await session.post(clear_url, headers={"Authorization": f"Bearer {token}"})
 
-    await sheets_update(token, f"'{RANKING_SHEET}'!A1:B{len(rows)}", rows)
+    await sheets_update(token, f"'{ranking_sheet}'!A1:B{len(rows)}", rows)
 
     # Também mescla o estado local, pra parar de arrastar a duplicata pra sempre
     state["player_points"] = player_pts
@@ -519,10 +550,11 @@ async def send_long_message(channel, text: str, limite: int = 1900):
 
 @client.event
 async def on_message(message: discord.Message):
-    if message.channel.id != CHANNEL_ID:
+    if message.channel.id not in CHANNELS:
         return
     if message.author.bot:
         return
+    _ctx.set(CHANNELS[message.channel.id])
 
     cmd = message.content.strip().lower()
     admin_commands = ("!atualizar", "!forcar", "!resetpontos")
@@ -702,7 +734,7 @@ async def on_message(message: discord.Message):
 @client.event
 async def on_ready():
     print(f"✅ Bot conectado como {client.user}")
-    print(f"📡 Canal: {CHANNEL_ID}")
+    print(f"📡 Canais: {CHANNEL_ID} (aba {RANKING_SHEET}) e {CHANNEL_ID_2} (aba {RANKING_SHEET_2})")
     print(f"📊 Planilha: {SPREADSHEET_ID}")
     print(f"💡 Comandos: !atualizar | !forcar | !ranking | !addpontos | !removepontos | !removeplayer | !addplayer | !reprocessar | !resetpontos")
 
