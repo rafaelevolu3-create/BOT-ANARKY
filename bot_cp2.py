@@ -245,8 +245,10 @@ async def extract_names_from_image(image_bytes: bytes, members: dict, media_type
             "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
                 {"type": "text", "text": (
-                    "CRITICAL: Your entire response must be ONLY a raw JSON array of strings. "
-                    "No explanations, no markdown, no text before or after. Just the array.\n\n"
+                    "CRITICAL: Your entire response must be ONLY a raw JSON object, no explanations, no markdown, "
+                    "no text before or after. Format: {\"server_time\": \"HH:MM\", \"names\": [\"Name1\", \"Name2\"]}.\n"
+                    "server_time is the time shown after 'Server Time:' in the screenshot (24h, HH:MM). "
+                    "Use null if it is not visible.\n\n"
                     "This is a Lineage 2 screenshot. Extract player character names ONLY from "
                     "the Party Members panel and the Leader field above it. "
                     "Do NOT extract names from chat, the game world, clan titles, or system messages.\n\n"
@@ -254,8 +256,8 @@ async def extract_names_from_image(image_bytes: bytes, members: dict, media_type
                     f"{json.dumps(roster)}\n\n"
                     "If a name you read closely matches one in the roster (ignoring case and l/I/1/L swaps), "
                     "return it EXACTLY as it appears in the roster.\n\n"
-                    "REMEMBER: respond with ONLY the JSON array. "
-                    'Example: ["PirataDM", "HanzelL"]'
+                    "REMEMBER: respond with ONLY the JSON object. "
+                    'Example: {"server_time": "19:47", "names": ["PirataDM", "HanzelL"]}'
                 )}
             ]
         }]
@@ -284,17 +286,35 @@ async def extract_names_from_image(image_bytes: bytes, members: dict, media_type
         print(f"[DEBUG] resposta sem texto. stop_reason={result.get('stop_reason')} tipos={[b.get('type') for b in blocos if isinstance(b, dict)]} bruto={str(result)[:600]}")
         raise RuntimeError("resposta inválida: a leitura da imagem voltou sem texto")
     text = text.strip().replace("```json", "").replace("```", "").strip()
+    data = None
     try:
-        names = json.loads(text)
+        data = json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r'\[[\s\S]*?\]', text)
-        if match:
-            names = json.loads(match.group(0))
-        else:
+        m_obj = re.search(r'\{[\s\S]*\}', text)
+        m_arr = re.search(r'\[[\s\S]*?\]', text)
+        try:
+            if m_obj:
+                data = json.loads(m_obj.group(0))
+            elif m_arr:
+                data = json.loads(m_arr.group(0))
+        except json.JSONDecodeError:
+            data = None
+        if data is None:
             raise Exception(f"Resposta inválida: {text[:200]}")
+    hora = None
+    if isinstance(data, dict):
+        names = data.get("names")
+        hora = data.get("server_time")
+    else:
+        names = data
     if not isinstance(names, list):
-        names = []  # resposta null/vazia: imagem sem painel de party, nenhum nome a extrair
-    return [n.strip() for n in names if isinstance(n, str) and n.strip()]
+        names = []  # imagem sem painel de party, nenhum nome a extrair
+    hh = None
+    if isinstance(hora, str):
+        m = re.match(r"\s*(\d{1,2})\s*:\s*(\d{2})", hora)
+        if m and 0 <= int(m.group(1)) <= 23:
+            hh = int(m.group(1))
+    return [n.strip() for n in names if isinstance(n, str) and n.strip()], hh
 
 # ── Atualizar Google Sheets ──────────────────────────────────────
 
@@ -400,11 +420,9 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
         msg_dt = msg.created_at.replace(tzinfo=timezone.utc).astimezone(BRASILIA_TZ)
         pts_por_presenca = 2 if is_weekend_window(msg_dt) else 1
 
-        event_names_validos = []
         event_names_ignorados = []
         event_erros = []
-        creditos = []  # (nome oficial) so aplicados se todas as imagens da mensagem forem lidas sem erro
-        ja_pontuados_no_evento = set()  # evita contar 2x o mesmo jogador (ex: aparece como Leader E como Party Member)
+        leituras = []  # (hora_do_jogo, [nomes]) de cada imagem; so aplicadas se todas forem lidas sem erro
 
         for attachment in images:
             try:
@@ -418,19 +436,8 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
                 if prep:
                     print(f"[INFO] {attachment.filename}: imagem reduzida de {len(image_bytes)} bytes")
                     image_bytes, mt = prep
-                names = await extract_names_from_image(image_bytes, members, mt)
-                excluded = set(state.get("excluded_players", []))
-                for name in names:
-                    norm = normalize(name)
-                    if norm not in members or norm in excluded:
-                        event_names_ignorados.append(name)
-                        continue
-                    if norm in ja_pontuados_no_evento:
-                        continue  # já pontuou nesse mesmo evento, ignora repetição
-                    official = members[norm]
-                    event_names_validos.append(official)
-                    creditos.append(official)
-                    ja_pontuados_no_evento.add(norm)
+                names, hora = await extract_names_from_image(image_bytes, members, mt)
+                leituras.append((hora, names))
             except Exception as e:
                 print(f"[ERRO] {attachment.filename}: {type(e).__name__}: {e}")
                 traceback.print_exc()
@@ -450,18 +457,46 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
             })
             continue
 
-        for official in creditos:
-            credit_points(state, official, pts_por_presenca)
+        # Separa as imagens em eventos pela hora do jogo (Server Time) mostrada nos prints.
+        # Prints sem hora legivel entram no mesmo evento da imagem anterior (ou da primeira com hora).
+        horas = [h for h, _ in leituras if h is not None]
+        grupos = {}  # hora -> lista de nomes (mantem ordem de aparicao)
+        ultima_hora = horas[0] if horas else None
+        for hora, names in leituras:
+            if hora is None:
+                hora = ultima_hora
+            else:
+                ultima_hora = hora
+            grupos.setdefault(hora, []).extend(names)
 
-        events.append({
-            "msg_id": msg_id,
-            "date": msg_dt.strftime("%Y-%m-%d %H:%M"),
-            "is_weekend": pts_por_presenca == 2,
-            "pontos_por_presenca": pts_por_presenca,
-            "validos": event_names_validos,
-            "ignorados": event_names_ignorados,
-            "erros": []
-        })
+        excluded = set(state.get("excluded_players", []))
+        base_date = msg_dt.strftime("%Y-%m-%d %H:%M")
+        for hora, names in grupos.items():
+            validos = []
+            ja_pontuados_no_evento = set()  # evita contar 2x o mesmo jogador no mesmo evento
+            ignorados = []
+            for name in names:
+                norm = normalize(name)
+                if norm not in members or norm in excluded:
+                    ignorados.append(name)
+                    continue
+                if norm in ja_pontuados_no_evento:
+                    continue
+                official = members[norm]
+                validos.append(official)
+                ja_pontuados_no_evento.add(norm)
+                credit_points(state, official, pts_por_presenca)
+            ignorados = list(dict.fromkeys(ignorados))
+            label = base_date if len(grupos) == 1 or hora is None else f"{base_date} (jogo {hora:02d}h)"
+            events.append({
+                "msg_id": msg_id,
+                "date": label,
+                "is_weekend": pts_por_presenca == 2,
+                "pontos_por_presenca": pts_por_presenca,
+                "validos": validos,
+                "ignorados": ignorados,
+                "erros": []
+            })
 
         state["processed_messages"].append(msg_id)
         if not cursor_travado:
