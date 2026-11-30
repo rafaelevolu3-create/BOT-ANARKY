@@ -135,16 +135,22 @@ async def sheets_update(token: str, range_: str, values: list):
 
 # ── Carregar membros da planilha ────────────────────────────────
 
+MEMBER_CP = {}  # {nome_normalizado: CP} preenchido por load_members (coluna B da aba MEMBERS)
+
 async def load_members() -> dict:
     """Retorna {nome_normalizado: nome_oficial} lendo a aba MEMBERS (coluna A = Nome, coluna B = CP)."""
     token  = await get_sheets_token()
     values = await sheets_get(token, f"'{MEMBERS_SHEET}'!A2:B1000")
     members = {}
+    cps = {}
     for row in values:
         if not row or not row[0].strip():
             continue
         name = row[0].strip()
         members[normalize(name)] = name
+        cps[normalize(name)] = row[1].strip() if len(row) > 1 and row[1].strip() else "Sem CP"
+    MEMBER_CP.clear()
+    MEMBER_CP.update(cps)
     return members
 
 def normalize(name: str) -> str:
@@ -519,7 +525,14 @@ def format_update_summary(events: list, state: dict) -> str:
         weekend_str = f" 🌟 **{ev['pontos_por_presenca']} pts/presença**" if ev["is_weekend"] else f" ({ev['pontos_por_presenca']} pt/presença)"
         lines.append(f"**Evento {i}** — {ev['date']}{weekend_str}")
         if ev["validos"]:
-            lines.append(f"  ✅ Pontuaram: {', '.join(ev['validos'])}")
+            por_cp = {}  # CP -> jogadores (ordem de aparicao)
+            for nome in ev["validos"]:
+                por_cp.setdefault(MEMBER_CP.get(normalize(nome), "Sem CP"), []).append(nome)
+            ppp = ev["pontos_por_presenca"]
+            for cp, nomes in por_cp.items():
+                lines.append(f"  • **{cp}**: {len(nomes)}×{ppp} presença = **{len(nomes) * ppp} pts**")
+                lines.append(f"    Jogadores: {', '.join(nomes)}")
+            lines.append(f"  ✅ Total: {len(ev['validos'])} jogadores, **{len(ev['validos']) * ppp} pts**")
         if ev["ignorados"]:
             lines.append(f"  ⚠️ Não cadastrados (ignorados): {', '.join(ev['ignorados'])}")
         agrupados = {}
