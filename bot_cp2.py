@@ -406,7 +406,7 @@ def erro_publico(e: Exception) -> str:
         return "a leitura demorou demais. Tente de novo."
     return f"falha ao ler a imagem (código {type(e).__name__}, detalhes nos logs do bot)."
 
-async def process_new_messages(channel, state: dict, members: dict, ignorar_cursor: bool = False) -> list:
+async def process_new_messages(channel, state: dict, members: dict, ignorar_cursor: bool = False, forcar_bonus: bool = False) -> list:
     """Processa imagens novas e retorna lista de eventos processados."""
     after_id = None if ignorar_cursor else state.get("last_message_id")
     kwargs = {"limit": None, "oldest_first": True}
@@ -431,7 +431,7 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
             continue
 
         msg_dt = msg.created_at.replace(tzinfo=timezone.utc).astimezone(BRASILIA_TZ)
-        pts_por_presenca = 2 if is_weekend_window(msg_dt) else 1
+        pts_por_presenca = 2 if (forcar_bonus or is_weekend_window(msg_dt)) else 1
 
         event_names_ignorados = []
         event_erros = []
@@ -612,8 +612,8 @@ async def on_message(message: discord.Message):
     _ctx.set(CHANNELS[message.channel.id])
 
     cmd = message.content.strip().lower()
-    admin_commands = ("!atualizar", "!forcar", "!resetpontos")
-    admin_prefixes = ("!addpontos ", "!removepontos ", "!removeplayer ", "!addplayer ", "!reprocessar ")
+    admin_commands = ("!atualizar", "!bonus", "!forcar", "!resetpontos")
+    admin_prefixes = ("!bonus ", "!addpontos ", "!addbonus ", "!removepontos ", "!removeplayer ", "!addplayer ", "!reprocessar ")
 
     if cmd in admin_commands or cmd.startswith(admin_prefixes):
         if not is_admin(message):
@@ -693,6 +693,29 @@ async def on_message(message: discord.Message):
         await update_sheets(state, members)
         save_state(state)
         await message.channel.send(f"✅ **+{qtd} pts** para **{name}** (novo total: **{novo_total} pts**) — Sheets atualizado!")
+        return
+
+    # !addbonus NomeDoJogador presencas — adiciona presencas com bonus de fim de semana (2 pts cada) (admin)
+    if cmd.startswith("!addbonus "):
+        name, presencas = parse_cmd_name_qty(message.content, "!addbonus")
+        if name is None:
+            await message.channel.send("❌ Uso correto: `!addbonus NomeDoJogador presenças` (cada presença vale 2 pts, bônus de fim de semana)")
+            return
+        qtd = presencas * 2
+        state = load_state()
+        norm = normalize(name)
+        state["excluded_players"] = [n for n in state.get("excluded_players", []) if n != norm]
+        existing = next((k for k in state["player_points"] if normalize(k) == norm), None)
+        if existing:
+            state["player_points"][existing] += qtd
+            novo_total = state["player_points"][existing]
+        else:
+            state["player_points"][name] = qtd
+            novo_total = qtd
+        members = await load_members()
+        await update_sheets(state, members)
+        save_state(state)
+        await message.channel.send(f"✅ **+{qtd} pts** ({presencas} presença(s) × 2, bônus de fim de semana) para **{name}** (novo total: **{novo_total} pts**) — Sheets atualizado!")
         return
 
     # !removepontos NomeDoJogador quantidade — remove pontos manualmente (admin)
@@ -776,6 +799,37 @@ async def on_message(message: discord.Message):
             await message.channel.send(f"❌ Erro: {e}")
         return
 
+    # !bonus — le os prints novos com bonus de fim de semana (2 pts) ignorando o horario da postagem (admin)
+    # !bonus N — relê os ultimos N eventos ja processados, agora com bonus (os pontos antigos deles ficam somados: remova antes)
+    if cmd == "!bonus" or cmd.startswith("!bonus "):
+        n = None
+        if cmd != "!bonus":
+            try:
+                n = int(cmd.split()[1])
+            except (IndexError, ValueError):
+                await message.channel.send("❌ Uso correto: `!bonus` (prints novos) ou `!bonus quantidade` (ex: `!bonus 3`)")
+                return
+            if n < 1 or n > 50:
+                await message.channel.send("❌ Informe uma quantidade entre 1 e 50.")
+                return
+        await message.channel.send("⏳ Lendo prints com bônus de fim de semana (2 pts/presença)..." if n is None
+                                   else f"⏳ Relendo os últimos {n} evento(s) com bônus de fim de semana (2 pts/presença)...")
+        try:
+            members = await load_members()
+            if not members:
+                await message.channel.send("❌ Não foi possível carregar a aba MEMBERS.")
+                return
+            state = load_state()
+            if n is not None:
+                state["processed_messages"] = state["processed_messages"][:-n]
+            events = await process_new_messages(message.channel, state, members, ignorar_cursor=(n is not None), forcar_bonus=True)
+            await update_sheets(state, members)
+            save_state(state)
+            await send_long_message(message.channel, format_update_summary(events, state))
+        except Exception as e:
+            await message.channel.send(f"❌ Erro: {e}")
+        return
+
     # !resetpontos — zera toda a pontuação (admin)
     if cmd == "!resetpontos":
         state = load_state()
@@ -791,7 +845,7 @@ async def on_ready():
     print(f"✅ Bot conectado como {client.user}")
     print(f"📡 Canais: {CHANNEL_ID} (aba {RANKING_SHEET}) e {CHANNEL_ID_2} (aba {RANKING_SHEET_2})")
     print(f"📊 Planilha: {SPREADSHEET_ID}")
-    print(f"💡 Comandos: !atualizar | !forcar | !ranking | !addpontos | !removepontos | !removeplayer | !addplayer | !reprocessar | !resetpontos")
+    print(f"💡 Comandos: !atualizar | !bonus | !forcar | !ranking | !addpontos | !addbonus | !removepontos | !removeplayer | !addplayer | !reprocessar | !resetpontos")
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
