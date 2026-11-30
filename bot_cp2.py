@@ -174,12 +174,14 @@ def parse_cmd_name_qty(content: str, prefix: str):
         return None, None
 
 def is_weekend_window(dt: datetime) -> bool:
-    """Sexta 20h00 até domingo 23h59, horário de Brasília."""
+    """Sexta 18h00 ate segunda 05h59, horario de Brasilia (2 pontos por presenca)."""
     weekday = dt.weekday()  # Segunda=0 ... Domingo=6
     if weekday == 4:
-        return dt.hour >= 20
+        return dt.hour >= 18
     if weekday in (5, 6):
         return True
+    if weekday == 0:
+        return dt.hour < 6
     return False
 
 def credit_points(state: dict, name: str, qtd: int):
