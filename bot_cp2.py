@@ -464,6 +464,7 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
                 "date": msg_dt.strftime("%Y-%m-%d %H:%M"),
                 "is_weekend": pts_por_presenca == 2,
                 "pontos_por_presenca": pts_por_presenca,
+                "bonus_forcado": forcar_bonus,
                 "validos": [],
                 "ignorados": event_names_ignorados,
                 "erros": event_erros
@@ -506,6 +507,7 @@ async def process_new_messages(channel, state: dict, members: dict, ignorar_curs
                 "date": label,
                 "is_weekend": pts_por_presenca == 2,
                 "pontos_por_presenca": pts_por_presenca,
+                "bonus_forcado": forcar_bonus,
                 "validos": validos,
                 "ignorados": ignorados,
                 "erros": []
@@ -527,9 +529,17 @@ def format_update_summary(events: list, state: dict) -> str:
         return "✅ Nenhum evento novo encontrado."
 
     falhas = sum(1 for e in events if e.get("erros"))
-    lines = [f"📊 **{len(events)} evento(s) encontrado(s)**" + (f", **{falhas} com falha**" if falhas else "") + "\n"]
+    lines = []
+    if any(e.get("bonus_forcado") for e in events):
+        lines.append("⚠️ Bônus de fim de semana forçado (2 pontos em todos os eventos)")
+    lines.append(f"📊 **{len(events)} evento(s) encontrado(s)**" + (f", **{falhas} com falha**" if falhas else "") + "\n")
     for i, ev in enumerate(events, 1):
-        weekend_str = f" 🌟 **{ev['pontos_por_presenca']} pts/presença**" if ev["is_weekend"] else f" ({ev['pontos_por_presenca']} pt/presença)"
+        if ev.get("bonus_forcado"):
+            weekend_str = " 🌟 **FIM DE SEMANA (x2)**"
+        elif ev["is_weekend"]:
+            weekend_str = f" 🌟 **{ev['pontos_por_presenca']} pts/presença**"
+        else:
+            weekend_str = f" ({ev['pontos_por_presenca']} pt/presença)"
         lines.append(f"**Evento {i}** — {ev['date']}{weekend_str}")
         if ev["validos"]:
             por_cp = {}  # CP -> jogadores (ordem de aparicao)
@@ -612,7 +622,7 @@ async def on_message(message: discord.Message):
     _ctx.set(CHANNELS[message.channel.id])
 
     cmd = message.content.strip().lower()
-    admin_commands = ("!atualizar", "!bonus", "!forcar", "!resetpontos")
+    admin_commands = ("!atualizar", "!atualizar fds", "!bonus", "!forcar", "!resetpontos")
     admin_prefixes = ("!bonus ", "!addpontos ", "!addbonus ", "!removepontos ", "!removeplayer ", "!addplayer ", "!reprocessar ")
 
     if cmd in admin_commands or cmd.startswith(admin_prefixes):
@@ -801,6 +811,8 @@ async def on_message(message: discord.Message):
 
     # !bonus — le os prints novos com bonus de fim de semana (2 pts) ignorando o horario da postagem (admin)
     # !bonus N — relê os ultimos N eventos ja processados, agora com bonus (os pontos antigos deles ficam somados: remova antes)
+    if cmd == "!atualizar fds":
+        cmd = "!bonus"
     if cmd == "!bonus" or cmd.startswith("!bonus "):
         n = None
         if cmd != "!bonus":
@@ -845,7 +857,7 @@ async def on_ready():
     print(f"✅ Bot conectado como {client.user}")
     print(f"📡 Canais: {CHANNEL_ID} (aba {RANKING_SHEET}) e {CHANNEL_ID_2} (aba {RANKING_SHEET_2})")
     print(f"📊 Planilha: {SPREADSHEET_ID}")
-    print(f"💡 Comandos: !atualizar | !bonus | !forcar | !ranking | !addpontos | !addbonus | !removepontos | !removeplayer | !addplayer | !reprocessar | !resetpontos")
+    print(f"💡 Comandos: !atualizar | !atualizar fds | !bonus | !forcar | !ranking | !addpontos | !addbonus | !removepontos | !removeplayer | !addplayer | !reprocessar | !resetpontos")
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
